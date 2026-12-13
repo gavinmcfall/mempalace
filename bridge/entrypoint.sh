@@ -1,6 +1,6 @@
 #!/bin/sh
 # MemPalace bridge entrypoint: ensure palace markers exist (idempotent, guarded),
-# then run supergateway in front of the patched stdio MCP server.
+# then run the native HTTP MCP server (serve.py) behind caddy.
 set -e
 
 : "${MEMPALACE_BACKEND:=pgvector}"
@@ -60,7 +60,7 @@ PY
 # supergateway, whose stateful stdio->http bridge spawned one serve.py per MCP
 # session and never reaped orphans — ~90 leaked processes (~5.8Gi) OOMKilled the
 # pod daily. serve.py imports mcp_server as M and calls M.main(), which parses
-# these args and serves HTTP with the custom ingest tool + status patch registered.
+# these args and serves HTTP with the custom ingest tool registered.
 # The native server pins Host to loopback (DNS-rebinding guard); caddy rewrites
 # Host to 127.0.0.1:8765 so proxied requests are accepted — clients stay unchanged.
 python /app/serve.py --transport http --host 127.0.0.1 --port 8765 &

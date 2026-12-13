@@ -8,13 +8,12 @@
 # proxied requests (keeps clients unchanged — no bearer token needed).
 FROM python:3.12-slim-bookworm
 
-# Pin: MemPalace develop @ this commit (2026-06-28, post-v3.5.0). Bumped from
-# afa749c1 (3.4.1) for the large-palace fixes that unblock mining on the 419k
-# shared palace: SQL-pushdown pagination for pgvector get() (#1840) and skip the
-# document column on metadata-only fetches (#1892) — together they kill the
-# full-table O(n×doc) fetch that stalled every mine — plus surrogate/NUL
-# mine-abort fixes (#1833/#1829) and an ONNX intra-op thread cap (#1068).
-ARG MEMPALACE_REF=8ec284db5dc57afd9fde1402a3912e71382dac6e
+# Pin: MemPalace v3.7.1 (2026-08-14). Bumped from develop@8ec284db (post-v3.5.0)
+# for #2038, which implements facet_counts on the pgvector backend: stock
+# tool_status now tallies wing/room with a SQL GROUP BY, so serve.py's own status
+# monkeypatch is gone. v3.7.1 is the smallest release containing #2038; between
+# the two refs the pgvector backend changed only by #2038 itself.
+ARG MEMPALACE_REF=359c579d2028fd5f4964984297abf67417e7c105
 ARG CADDY_VERSION=2.8.4
 
 RUN pip install --no-cache-dir \
