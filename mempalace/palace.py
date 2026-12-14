@@ -1551,6 +1551,34 @@ def iter_collection_metadata(collection, page_size: int = 1000):
         offset += len(batch_ids)
 
 
+def iter_collection_id_metadata(collection, *, keys=None, where=None, page_size: int = 1000):
+    """Yield ``(id, metadata)`` for every drawer in ``collection`` matching ``where``.
+
+    A backend that sets ``supports_metadata_scan = True`` (pgvector) serves
+    this from ``iter_id_metadata()``: one keyset walk that never reads the
+    document and, given ``keys``, reads only those metadata keys. Every other
+    collection is paged through ``get(where=, limit=, offset=,
+    include=["metadatas"])`` and yields whole metadata dicts, so ``keys`` is
+    only a hint: read the keys you named and nothing else.
+    """
+    if getattr(collection, "supports_metadata_scan", False) is True:
+        yield from collection.iter_id_metadata(keys=keys, where=where, page_size=page_size)
+        return
+    offset = 0
+    while True:
+        kwargs = {"include": ["metadatas"], "limit": page_size, "offset": offset}
+        if where:
+            kwargs["where"] = where
+        batch = collection.get(**kwargs)
+        batch_ids = batch["ids"] or []
+        batch_meta = batch["metadatas"] or []
+        for idx, drawer_id in enumerate(batch_ids):
+            yield drawer_id, batch_meta[idx] if idx < len(batch_meta) else None
+        if len(batch_ids) < page_size:
+            return
+        offset += len(batch_ids)
+
+
 # Above this many candidate files, one filtered get per page costs more than a
 # single full scan, so the scoped path in prefetch_mined_set stops paying off.
 _PREFETCH_SCOPE_THRESHOLD = 50

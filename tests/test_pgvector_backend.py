@@ -137,13 +137,25 @@ class _FakePgVectorClient:
             )
         return out
 
-    def scan_metadata(self, table, *, after_id=None, limit=1000):
-        # Mirror the real backend: keyset page in id order, metadata only.
-        self.scan_calls.append({"after_id": after_id, "limit": limit})
-        rows = sorted(self._filtered(table, None), key=lambda row: row["id"])
+    def scan_metadata(self, table, *, after_id=None, limit=1000, keys=None, where=None):
+        # Mirror the real backend: keyset page in id order, metadata only,
+        # narrowed to ``keys`` (missing or null keys left out) when given.
+        call = {"after_id": after_id, "limit": limit}
+        if keys is not None:
+            call["keys"] = keys
+        if where is not None:
+            call["where"] = where
+        self.scan_calls.append(call)
+        rows = sorted(self._filtered(table, where), key=lambda row: row["id"])
         if after_id is not None:
             rows = [row for row in rows if row["id"] > after_id]
-        return [(row["id"], row.get("metadata") or {}) for row in rows[:limit]]
+        out = []
+        for row in rows[:limit]:
+            meta = row.get("metadata") or {}
+            if keys:
+                meta = {key: meta[key] for key in keys if meta.get(key) is not None}
+            out.append((row["id"], meta))
+        return out
 
     def delete_rows(self, table, *, ids=None, where=None):
         rows = self.tables.get(table, {"rows": {}})["rows"]
@@ -1190,8 +1202,11 @@ def _recording_client(rows=None):
     client = _PgVectorClient(_PgVectorConfig(dsn="postgresql://localhost/unused", namespace=None))
     calls = []
 
-    def fake_execute(sql, params=None, *, fetch=False, many=False):
+    client.prepare_flags = []
+
+    def fake_execute(sql, params=None, *, fetch=False, many=False, prepare=None):
         calls.append((sql, list(params or [])))
+        client.prepare_flags.append(prepare)
         return list(rows or []) if fetch else None
 
     client._execute = fake_execute
@@ -1281,3 +1296,88 @@ def test_pgvector_iter_metadata_empty_palace_yields_nothing(tmp_path, fake_pgvec
     _backend, col = _collection(tmp_path)
 
     assert list(col.iter_metadata()) == []
+
+
+def test_pgvector_scan_metadata_narrows_keys_and_filters_in_sql():
+    client, calls = _recording_client(
+        rows=[
+            ("a", "2026-12-14T07:00:00", "string", None, None),
+            ("b", "2026-12-14T08:00:00", "string", "2", "number"),
+            ("c", None, None, None, "null"),
+        ]
+    )
+
+    page = client.scan_metadata(
+        "t", keys=["filed_at", "chunk_index"], where={"wing": "x"}, after_id="0", limit=5
+    )
+
+    sql, params = calls[0]
+    assert sql.startswith(
+        "SELECT id, metadata ->> %s::text, jsonb_typeof(metadata -> %s::text), "
+        "metadata ->> %s::text, jsonb_typeof(metadata -> %s::text) FROM"
+    )
+    assert sql.endswith("WHERE (metadata @> %s::jsonb) AND id > %s ORDER BY id LIMIT %s")
+    assert "document" not in sql and "OFFSET" not in sql
+    assert params[:4] == ["filed_at", "filed_at", "chunk_index", "chunk_index"]
+    assert json.loads(params[4]) == {"wing": "x"}
+    assert params[5:] == ["0", 5]
+    # Planned with its values every time, never as a generic prepared plan.
+    assert client.prepare_flags == [False]
+    # Missing keys and JSON nulls are left out; numbers keep their type.
+    assert page == [
+        ("a", {"filed_at": "2026-12-14T07:00:00"}),
+        ("b", {"filed_at": "2026-12-14T08:00:00", "chunk_index": 2}),
+        ("c", {}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "json_type", "expected"),
+    [
+        ("plain", "string", "plain"),
+        ('{"not": "parsed"}', "string", '{"not": "parsed"}'),
+        ("3", "number", 3),
+        ("1.5", "number", 1.5),
+        ("true", "boolean", True),
+        ("false", "boolean", False),
+        ('["x", "y"]', "array", ["x", "y"]),
+        ('{"k": 1}', "object", {"k": 1}),
+        ("null", "null", None),
+        (None, None, None),
+    ],
+)
+def test_pgvector_json_value_from_text_keeps_the_json_type(text, json_type, expected):
+    from mempalace.backends.pgvector import _json_value_from_text
+
+    assert _json_value_from_text(text, json_type) == expected
+
+
+def test_pgvector_iter_id_metadata_yields_ids_with_only_the_named_keys(tmp_path, fake_pgvector):
+    _backend, col = _collection(tmp_path)
+    col.add(
+        ids=["c", "a", "d", "b"],
+        documents=["dc", "da", "dd", "db"],
+        metadatas=[
+            {"wing": "x", "filed_at": "2026-01-03", "source_file": "c.md"},
+            {"wing": "x", "filed_at": "2026-01-01", "source_file": "a.md"},
+            {"wing": "y", "filed_at": "2026-01-04", "source_file": "d.md"},
+            {"wing": "x", "source_file": "b.md"},
+        ],
+        embeddings=[[1, 0], [0, 1], [0.5, 0.5], [0.2, 0.8]],
+    )
+    client = fake_pgvector.instances[0]
+    client.scroll_calls.clear()
+
+    rows = list(col.iter_id_metadata(keys=["filed_at"], where={"wing": "x"}, page_size=2))
+
+    assert rows == [
+        ("a", {"filed_at": "2026-01-01", "wing": "x"}),
+        ("b", {"wing": "x"}),
+        ("c", {"filed_at": "2026-01-03", "wing": "x"}),
+    ]
+    # The filter's own key is added to the scan so the exact re-check can run.
+    assert client.scan_calls == [
+        {"after_id": None, "limit": 2, "keys": ["filed_at", "wing"], "where": {"wing": "x"}},
+        {"after_id": "b", "limit": 2, "keys": ["filed_at", "wing"], "where": {"wing": "x"}},
+    ]
+    assert client.scroll_calls == []

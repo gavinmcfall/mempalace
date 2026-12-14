@@ -3236,6 +3236,69 @@ def test_legacy_diary_chunks_resolve_without_parent_drawer_id(monkeypatch, confi
     assert deleted["chunks_deleted"] == 3
 
 
+def test_list_drawers_reads_text_only_for_the_returned_page(monkeypatch, config, palace_path, kg):
+    """list_drawers indexes drawers from metadata alone and reads text, with
+    one get by ids, only for the page it returns. Reading every drawer's text
+    took minutes on a large pgvector palace and blocked every other tool."""
+    _patch_mcp_server(monkeypatch, config, kg)
+    _client, col = _get_collection(palace_path, create=True)
+    del _client
+    from mempalace import mcp_server
+
+    col.upsert(
+        ids=[f"drawer_{n}" for n in range(5)],
+        documents=[f"text {n}" for n in range(5)],
+        metadatas=[
+            {"wing": "w", "room": "r", "filed_at": f"2026-01-0{n + 1}T00:00:00"} for n in range(5)
+        ],
+    )
+    parent = "drawer_2_parent"
+    col.upsert(
+        ids=[f"{parent}_chunk_b", f"{parent}_chunk_a"],
+        documents=["second", "first "],
+        metadatas=[
+            {
+                "wing": "w",
+                "room": "r",
+                "chunk_index": index,
+                "parent_drawer_id": parent,
+                "filed_at": "2026-01-09T00:00:00",
+            }
+            for index in (1, 0)
+        ],
+    )
+
+    class _GetSpy:
+        def __init__(self, inner):
+            self._inner = inner
+            self.calls = []
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get(self, **kwargs):
+            self.calls.append(kwargs)
+            return self._inner.get(**kwargs)
+
+    spy = _GetSpy(mcp_server._get_collection())
+    monkeypatch.setattr(mcp_server, "_get_collection", lambda *args, **kwargs: spy)
+
+    result = mcp_server.tool_list_drawers(limit=2, offset=2)
+
+    assert result["total"] == 6
+    assert [d["drawer_id"] for d in result["drawers"]] == ["drawer_2", parent]
+    assert result["drawers"][0]["content_preview"] == "text 2"
+    chunked = result["drawers"][1]
+    assert chunked["content_preview"] == "first second"
+    assert chunked["chunk_ids"] == [f"{parent}_chunk_a", f"{parent}_chunk_b"]
+    assert chunked["metadata"]["chunks"] == 2
+    text_reads = [call for call in spy.calls if "documents" in (call.get("include") or [])]
+    assert len(text_reads) == 1
+    assert sorted(text_reads[0]["ids"]) == sorted(
+        ["drawer_2", f"{parent}_chunk_a", f"{parent}_chunk_b"]
+    )
+
+
 # ── Delete by source (#1722) ────────────────────────────────────────────
 
 

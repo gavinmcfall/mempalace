@@ -2786,89 +2786,106 @@ def _drawer_payload(record):
     return payload
 
 
-def _fetch_drawer_rows(col, where=None, page_size: int = 1000):
-    ids = []
-    documents = []
-    metadatas = []
-    offset = 0
+# The metadata keys list_drawers needs to group chunks into logical drawers,
+# order them and apply the filed_at window. Everything else (the text and the
+# rest of the metadata) is read only for the drawers on the returned page.
+_DRAWER_INDEX_KEYS = (*_PARENT_ID_KEYS, "chunk_index", "filed_at")
 
-    while True:
-        kwargs = {
-            "include": ["documents", "metadatas"],
-            "limit": page_size,
-            "offset": offset,
-        }
-        if where:
-            kwargs["where"] = where
-
-        result = col.get(**kwargs)
-        batch_ids = _chroma_field(result, "ids", []) or []
-        if not batch_ids:
-            break
-
-        batch_docs = _chroma_field(result, "documents", []) or []
-        batch_metas = _chroma_field(result, "metadatas", []) or []
-
-        ids.extend(batch_ids)
-
-        for idx in range(len(batch_ids)):
-            documents.append(batch_docs[idx] if idx < len(batch_docs) else "")
-            metadatas.append(batch_metas[idx] if idx < len(batch_metas) else {})
-
-        offset += len(batch_ids)
-        if len(batch_ids) < page_size:
-            break
-
-    return ids, documents, metadatas
+# Rows per page of the index pass. Index rows are a few small keys, so large
+# pages are cheap and keep the round trips down on a palace of 500k+ drawers.
+_DRAWER_INDEX_PAGE_SIZE = 5000
 
 
-def _collapse_drawer_rows(ids, documents, metadatas):
+def _drawer_index(col, where=None):
+    """List every logical drawer matching ``where``, without reading any text.
+
+    Each entry is ``{"drawer_id", "ids", "chunked", "filed_at"}``: a single
+    drawer is its own row; chunks that share a parent id become one drawer
+    whose ``ids`` are its chunks in ``chunk_index`` order and whose
+    ``filed_at`` is the first chunk's. Entries come back sorted by drawer id.
+    """
+    from .palace import iter_collection_id_metadata
+
     groups = {}
     singles = []
-
-    for idx, drawer_id in enumerate(ids):
-        doc = documents[idx] if idx < len(documents) else ""
-        meta = _safe_meta(metadatas[idx] if idx < len(metadatas) else {})
+    for drawer_id, meta in iter_collection_id_metadata(
+        col, keys=_DRAWER_INDEX_KEYS, where=where, page_size=_DRAWER_INDEX_PAGE_SIZE
+    ):
+        meta = _safe_meta(meta)
         parent_id = _logical_parent_id(meta)
-
         if parent_id:
             groups.setdefault(parent_id, []).append(
-                (_chunk_index(meta), drawer_id, doc or "", meta)
+                (_chunk_index(meta), drawer_id, meta.get("filed_at"))
             )
         else:
-            singles.append((drawer_id, doc or "", meta))
+            singles.append((drawer_id, meta.get("filed_at")))
 
-    grouped_ids = set(groups)
-    drawers = []
-
-    for drawer_id, doc, meta in singles:
-        # If both a legacy logical row and chunks exist, display one logical row.
-        if drawer_id in grouped_ids:
-            continue
-
-        safe_meta = _response_safe_meta(meta)
-        drawers.append(
-            {
-                "drawer_id": drawer_id,
-                "wing": safe_meta.get("wing", ""),
-                "room": safe_meta.get("room", ""),
-                "content_preview": _content_preview(doc),
-                "metadata": safe_meta,
-            }
-        )
-
+    entries = [
+        {"drawer_id": drawer_id, "ids": [drawer_id], "chunked": False, "filed_at": filed_at}
+        # If both a legacy logical row and chunks exist, list one logical row.
+        for drawer_id, filed_at in singles
+        if drawer_id not in groups
+    ]
     for parent_id, parts in groups.items():
-        parts.sort(key=lambda row: (row[0], row[1]))
-        chunk_ids = [row[1] for row in parts]
-        content = "".join(row[2] for row in parts)
-
-        safe_meta = _response_safe_meta(parts[0][3] if parts else {})
-        safe_meta["chunks"] = len(chunk_ids)
-        safe_meta["chunk_ids"] = chunk_ids
-
-        drawers.append(
+        parts.sort(key=lambda part: (part[0], part[1]))
+        entries.append(
             {
                 "drawer_id": parent_id,
+                "ids": [part[1] for part in parts],
+                "chunked": True,
+                "filed_at": parts[0][2],
+            }
+        )
+    entries.sort(key=lambda entry: entry["drawer_id"])
+    return entries
+
+
+def _render_drawer_page(col, entries):
+    """Read the text and metadata of the drawers in ``entries`` and build their payloads.
+
+    One ``get(ids=...)`` for every row on the page. A drawer whose rows were
+    deleted after the index pass is left out.
+    """
+    wanted = [row_id for entry in entries for row_id in entry["ids"]]
+    if not wanted:
+        return []
+    result = col.get(ids=wanted, include=["documents", "metadatas"])
+    got_ids = _chroma_field(result, "ids", []) or []
+    got_docs = _chroma_field(result, "documents", []) or []
+    got_metas = _chroma_field(result, "metadatas", []) or []
+    rows = {
+        row_id: (
+            (got_docs[idx] if idx < len(got_docs) else "") or "",
+            _safe_meta(got_metas[idx] if idx < len(got_metas) else {}),
+        )
+        for idx, row_id in enumerate(got_ids)
+    }
+
+    drawers = []
+    for entry in entries:
+        present = [(row_id, rows[row_id]) for row_id in entry["ids"] if row_id in rows]
+        if not present:
+            continue
+        safe_meta = _response_safe_meta(present[0][1][1])
+        if not entry["chunked"]:
+            drawers.append(
+                {
+                    "drawer_id": entry["drawer_id"],
+                    "wing": safe_meta.get("wing", ""),
+                    "room": safe_meta.get("room", ""),
+                    "content_preview": _content_preview(present[0][1][0]),
+                    "metadata": safe_meta,
+                }
+            )
+            continue
+
+        chunk_ids = [row_id for row_id, _row in present]
+        content = "".join(row[0] for _row_id, row in present)
+        safe_meta["chunks"] = len(chunk_ids)
+        safe_meta["chunk_ids"] = chunk_ids
+        drawers.append(
+            {
+                "drawer_id": entry["drawer_id"],
                 "wing": safe_meta.get("wing", ""),
                 "room": safe_meta.get("room", ""),
                 "content_preview": _content_preview(content),
@@ -2877,8 +2894,6 @@ def _collapse_drawer_rows(ids, documents, metadatas):
                 "chunk_ids": chunk_ids,
             }
         )
-
-    drawers.sort(key=lambda item: item["drawer_id"])
     return drawers
 
 
@@ -3559,10 +3574,16 @@ def tool_list_drawers(
     Optional ``since`` / ``before`` filter by drawer ``filed_at`` (ISO date or
     timestamp): ``since`` is inclusive, ``before`` is exclusive (#1128). A
     drawer whose ``filed_at`` is missing or unparseable is excluded while a
-    date bound is active. The filter is applied in Python after the rows are
-    fetched — ChromaDB rejects string operands for ``$gte``/``$lt`` (1.5.7),
-    and ``filed_at`` is stored as an ISO string, so a server-side ``where``
-    comparison is not available.
+    date bound is active. The filter is applied in Python — ChromaDB rejects
+    string operands for ``$gte``/``$lt`` (1.5.7), and ``filed_at`` is stored as
+    an ISO string, so a server-side ``where`` comparison is not available.
+
+    Every drawer matching ``wing``/``room`` is indexed by a metadata-only pass
+    (ids, chunk keys and ``filed_at``), which is filtered, sorted and paged;
+    text and full metadata are then read only for the drawers on the page.
+    Reading every drawer's text in OFFSET pages, as this used to, took minutes
+    on a pgvector palace of 550k drawers (each page re-walks the rows before
+    it), and held the HTTP server's tool lock all the while.
     """
     limit = max(1, min(limit, _MAX_RESULTS))
     offset = max(0, offset)
@@ -3595,21 +3616,20 @@ def tool_list_drawers(
         elif len(conditions) > 1:
             where = {"$and": conditions}
 
-        ids, documents, metadatas = _fetch_drawer_rows(col, where=where)
-        drawers = _collapse_drawer_rows(ids, documents, metadatas)
+        entries = _drawer_index(col, where=where)
 
         if since_dt is not None or before_dt is not None:
-            drawers = [
-                d
-                for d in drawers
-                if _filed_at_in_window(d.get("metadata", {}).get("filed_at"), since_dt, before_dt)
+            entries = [
+                entry
+                for entry in entries
+                if _filed_at_in_window(entry["filed_at"], since_dt, before_dt)
             ]
 
-        page = drawers[offset : offset + limit]
+        page = _render_drawer_page(col, entries[offset : offset + limit])
 
         return {
             "drawers": page,
-            "total": len(drawers),
+            "total": len(entries),
             "count": len(page),
             "offset": offset,
             "limit": limit,

@@ -236,6 +236,35 @@ def _matches_where(meta: dict, where: Optional[dict]) -> bool:
     return True
 
 
+def _json_value_from_text(text: Optional[str], json_type: Optional[str]) -> Any:
+    """Rebuild a metadata value from ``metadata ->> key`` and ``jsonb_typeof``.
+
+    Strings come back as they are, with no JSON parsing; a missing key or a
+    JSON null comes back as ``None``.
+    """
+    if text is None or json_type in (None, "null"):
+        return None
+    if json_type == "string":
+        return text
+    if json_type == "boolean":
+        return text == "true"
+    return json.loads(text)
+
+
+def _where_fields(where: Optional[dict]) -> list[str]:
+    """Return the metadata keys a ``where`` filter reads, in first-seen order."""
+    fields: list[str] = []
+    if not isinstance(where, dict):
+        return fields
+    for key, expected in where.items():
+        if key in ("$and", "$or"):
+            for clause in expected or []:
+                fields.extend(_where_fields(clause))
+        elif not key.startswith("$"):
+            fields.append(key)
+    return fields
+
+
 def _matches_where_document(document: str, where_document: Optional[dict]) -> bool:
     if not where_document:
         return True
@@ -532,7 +561,16 @@ class _PgVectorClient:
                 raise BackendError(f"pgvector connection failed: {exc}") from exc
             return self._conn
 
-    def _execute(self, sql: str, params=None, *, fetch: bool = False, many: bool = False):
+    def _execute(
+        self,
+        sql: str,
+        params=None,
+        *,
+        fetch: bool = False,
+        many: bool = False,
+        prepare: Optional[bool] = None,
+    ):
+        """Run ``sql``; ``prepare`` is psycopg's (``False``: plan every run with its values)."""
         with self._lock:
             conn = self._connect()
             try:
@@ -541,7 +579,10 @@ class _PgVectorClient:
                         cur.executemany(sql, params or [])
                         rows = None
                     else:
-                        cur.execute(sql, params or [])
+                        if prepare is None:
+                            cur.execute(sql, params or [])
+                        else:
+                            cur.execute(sql, params or [], prepare=prepare)
                         rows = cur.fetchall() if fetch else None
                 conn.commit()
             except Exception as exc:  # noqa: BLE001 - normalize to BackendError
@@ -720,7 +761,13 @@ class _PgVectorClient:
         ]
 
     def scan_metadata(
-        self, table: str, *, after_id: Optional[str] = None, limit: int = 1000
+        self,
+        table: str,
+        *,
+        after_id: Optional[str] = None,
+        limit: int = 1000,
+        keys: Optional[list[str]] = None,
+        where: Optional[dict] = None,
     ) -> list[tuple[str, dict]]:
         """One keyset page of ``(id, metadata)`` in primary-key order.
 
@@ -729,25 +776,60 @@ class _PgVectorClient:
         ``ORDER BY id OFFSET n`` re-walks the first n entries on each page,
         which makes a full pass quadratic in the table size. The document
         column is never read.
+
+        ``keys`` narrows each metadata dict to those keys in SQL, so the rest
+        of the JSON never crosses the wire; a key that is missing or holds JSON
+        null is left out of the dict. Each key is read as its text plus its
+        JSON type, and only non-string values are parsed, so a narrow scan
+        costs about what reading text columns costs: decoding one jsonb value
+        per row took 19 s for 550k drawers on a busy bridge, text 6 s.
+        ``where`` is the pushdown filter subset (see :func:`_where_to_sql`);
+        callers re-check it with :func:`_matches_where`.
         """
         qi = _quote_identifier(table)
         params: list = []
-        sql = f"SELECT id, metadata FROM {qi}"
+        if keys:
+            columns = []
+            for key in keys:
+                columns.append("metadata ->> %s::text, jsonb_typeof(metadata -> %s::text)")
+                params.extend([str(key), str(key)])
+            meta_sql = ", ".join(columns)
+        else:
+            meta_sql = "metadata"
+        conditions = []
+        if where:
+            conditions.append(f"({_where_to_sql(where, params)})")
         if after_id is not None:
-            sql += " WHERE id > %s"
+            conditions.append("id > %s")
             params.append(str(after_id))
+        sql = f"SELECT id, {meta_sql} FROM {qi}"
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY id LIMIT %s"
         params.append(int(limit))
-        rows = self._execute(sql, params, fetch=True)
-        return [
-            (
-                str(record[0]),
-                record[1]
-                if isinstance(record[1], dict)
-                else (json.loads(record[1]) if record[1] else {}),
-            )
-            for record in rows or []
-        ]
+        # Never prepared: after five runs psycopg prepares a statement and
+        # Postgres may switch to a generic plan, which cannot estimate
+        # "metadata @> $n" and guesses 0.1% of rows match. With a filter that
+        # plan bitmap-scans every matching row and sorts them on every page
+        # (300k rows a page, 30 s a pass on a 550k palace); planned with its
+        # values each page walks the primary key from after_id instead.
+        rows = self._execute(sql, params, fetch=True, prepare=False)
+        out = []
+        for record in rows or []:
+            if keys:
+                meta = {}
+                for idx, key in enumerate(keys):
+                    value = _json_value_from_text(record[1 + 2 * idx], record[2 + 2 * idx])
+                    if value is not None:
+                        meta[key] = value
+            else:
+                meta = (
+                    record[1]
+                    if isinstance(record[1], dict)
+                    else (json.loads(record[1]) if record[1] else {})
+                )
+            out.append((str(record[0]), meta))
+        return out
 
     def delete_rows(
         self,
@@ -963,17 +1045,43 @@ class PgVectorCollection(BaseCollection):
         the document text over the wire: on 1.46M drawers one full pass took
         39 minutes that way and 15 seconds this way.
         """
+        for _row_id, meta in self.iter_id_metadata(page_size=page_size):
+            yield meta
+
+    def iter_id_metadata(self, *, keys=None, where=None, page_size: int = 1000):
+        """Yield ``(id, metadata)`` for every drawer matching ``where``, in id order.
+
+        The same keyset walk as :meth:`iter_metadata`. ``keys`` limits each
+        dict to the named keys, plus any key ``where`` reads; a key that is
+        missing or null is left out, so ``meta.get(key)`` reads the same as on
+        the whole dict. ``where`` is pushed into SQL when the pgvector subset
+        allows it and always re-checked with :func:`_matches_where`, because
+        ``metadata @> ...`` is broader than an exact match for array and object
+        values.
+        """
+        _validate_where(where)
         self._ensure_open()
         if not self._table_exists():
             if self._marker_exists():
                 raise CollectionNotInitializedError(self._collection_name)
             return
+        pushdown = None if _requires_local_filter(where) else where
+        scan_keys = None
+        if keys:
+            scan_keys = list(dict.fromkeys([*keys, *_where_fields(where)]))
         page_size = max(1, int(page_size))
         after_id = None
         while True:
-            page = self._client.scan_metadata(self._table, after_id=after_id, limit=page_size)
-            for _row_id, meta in page:
-                yield meta
+            page = self._client.scan_metadata(
+                self._table,
+                after_id=after_id,
+                limit=page_size,
+                keys=scan_keys,
+                where=pushdown,
+            )
+            for row_id, meta in page:
+                if not where or _matches_where(meta, where):
+                    yield row_id, meta
             if len(page) < page_size:
                 return
             after_id = page[-1][0]
