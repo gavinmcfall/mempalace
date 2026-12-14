@@ -8,17 +8,20 @@
 # proxied requests (keeps clients unchanged — no bearer token needed).
 FROM python:3.12-slim-bookworm
 
-# Pin: MemPalace v3.7.1 (2026-08-14) plus one commit, on this fork's branch
+# Pin: MemPalace v3.7.1 (2026-08-14) plus two commits, on this fork's branch
 # bridge/mempalace-v3.7.1-patched. v3.7.1 brought #2038 (facet_counts on the
 # pgvector backend, so stock tool_status tallies wing/room with a SQL GROUP BY).
-# The extra commit makes background mining usable on a 1.46M-drawer palace:
-# keyset metadata scans without the document column, prefetch scoped to the
-# files being mined, get(ids=) pushed into SQL, and the transcript mtime taken
-# before it is read. Upstream v3.12 has most of it already, but not the keyset
-# scan; drop the patch when the pin moves to an upstream release that has all
-# of it.
+# The first extra commit makes background mining usable on a 1.46M-drawer
+# palace: keyset metadata scans without the document column, prefetch scoped to
+# the files being mined, get(ids=) pushed into SQL, and the transcript mtime
+# taken before it is read. The second makes mempalace_list_drawers index the
+# palace from four metadata keys and read text only for the page it returns;
+# it used to read every drawer's text, taking minutes and holding the HTTP
+# server's tool lock so status and search timed out behind it. Upstream v3.12
+# has most of the first already, but not the keyset scan or the second; drop
+# the patch when the pin moves to an upstream release that has all of it.
 ARG MEMPALACE_REPO=gavinmcfall/mempalace
-ARG MEMPALACE_REF=c0a7062d4e1b76683da520d63e920720f0afcb42
+ARG MEMPALACE_REF=444134f31268c28c57bdd871a33c0cb0a5dbe69f
 ARG CADDY_VERSION=2.8.4
 
 RUN pip install --no-cache-dir \
