@@ -678,10 +678,20 @@ class _PgVectorClient:
         with_document: bool = True,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
+        ids: Optional[list] = None,
     ) -> list[dict]:
         qi = _quote_identifier(table)
         params: list = []
+        if ids is not None and not ids:
+            return []
         where_sql = _where_to_sql(where, params) if where else "TRUE"
+        if ids is not None:
+            # ``id`` is the primary key: an id lookup is an index probe, not a
+            # scan of every row (the collision guard calls get(ids=...) once
+            # per upsert batch, so a scan here cost a whole-table read per
+            # 1000 drawers filed).
+            where_sql = f"({where_sql}) AND id = ANY(%s)"
+            params.append([str(item) for item in ids])
         # Project NULL into the document slot when the caller only needs
         # metadata (e.g. mempalace_status's wing/room tally). Keeps the
         # positional _row parser unchanged — document remains record[1] —
@@ -706,6 +716,36 @@ class _PgVectorClient:
         rows = self._execute(sql, params, fetch=True)
         return [
             self._row(record, with_embedding=with_embedding, with_distance=False)
+            for record in rows or []
+        ]
+
+    def scan_metadata(
+        self, table: str, *, after_id: Optional[str] = None, limit: int = 1000
+    ) -> list[tuple[str, dict]]:
+        """One keyset page of ``(id, metadata)`` in primary-key order.
+
+        ``WHERE id > last_id ORDER BY id LIMIT n`` walks the primary-key index
+        from where the previous page stopped, so every page costs the same.
+        ``ORDER BY id OFFSET n`` re-walks the first n entries on each page,
+        which makes a full pass quadratic in the table size. The document
+        column is never read.
+        """
+        qi = _quote_identifier(table)
+        params: list = []
+        sql = f"SELECT id, metadata FROM {qi}"
+        if after_id is not None:
+            sql += " WHERE id > %s"
+            params.append(str(after_id))
+        sql += " ORDER BY id LIMIT %s"
+        params.append(int(limit))
+        rows = self._execute(sql, params, fetch=True)
+        return [
+            (
+                str(record[0]),
+                record[1]
+                if isinstance(record[1], dict)
+                else (json.loads(record[1]) if record[1] else {}),
+            )
             for record in rows or []
         ]
 
@@ -893,6 +933,7 @@ class PgVectorCollection(BaseCollection):
         with_document=True,
         limit=None,
         offset=None,
+        ids=None,
     ) -> list[dict]:
         self._ensure_open()
         if not self._table_exists():
@@ -906,7 +947,36 @@ class PgVectorCollection(BaseCollection):
             with_document=with_document,
             limit=limit,
             offset=offset,
+            ids=ids,
         )
+
+    # palace.iter_collection_metadata() checks this flag (``is True``) and
+    # then reads through iter_metadata() instead of paging get().
+    supports_metadata_scan = True
+
+    def iter_metadata(self, page_size: int = 1000):
+        """Yield every drawer's metadata dict, in primary-key order.
+
+        A keyset walk that never reads the document column, for the callers
+        that sweep the whole palace (the miner's prefetches, hallways). Paging
+        ``get(limit=, offset=)`` instead costs O(offset) per page in SQL plus
+        the document text over the wire: on 1.46M drawers one full pass took
+        39 minutes that way and 15 seconds this way.
+        """
+        self._ensure_open()
+        if not self._table_exists():
+            if self._marker_exists():
+                raise CollectionNotInitializedError(self._collection_name)
+            return
+        page_size = max(1, int(page_size))
+        after_id = None
+        while True:
+            page = self._client.scan_metadata(self._table, after_id=after_id, limit=page_size)
+            for _row_id, meta in page:
+                yield meta
+            if len(page) < page_size:
+                return
+            after_id = page[-1][0]
 
     def get_all_metadata(self, where=None) -> list[dict]:
         """Single-pass metadata-only fetch — projects out the document column.
@@ -947,7 +1017,7 @@ class PgVectorCollection(BaseCollection):
         _validate_where(where)
         _validate_where(where_document)
         pushdown = None if _requires_local_filter(where, where_document) else where
-        rows = self._scroll(where=pushdown, with_embedding=with_embedding)
+        rows = self._scroll(where=pushdown, with_embedding=with_embedding, ids=ids)
         id_set = set(ids) if ids is not None else None
         return [
             row

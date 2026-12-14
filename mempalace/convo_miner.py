@@ -635,8 +635,13 @@ def _file_chunks_locked(
     extract_mode,
     authored_at=None,
     content_hash=None,
+    read_mtime=None,
 ):
     """Lock the source file, purge stale drawers, and upsert fresh chunks.
+
+    ``read_mtime`` is the file's mtime taken just before it was read. When
+    given it is stored as ``source_mtime``; otherwise the mtime is read at
+    filing time, as before.
 
     Combines the per-file serialization that prevents concurrent agents from
     duplicating work (via mine_lock) with the rebuild contract
@@ -695,10 +700,7 @@ def _file_chunks_locked(
         # a stable mtime + any surviving drawer permanently skips the file
         # and the missing exchanges never come back.
         filed_at = datetime.now().isoformat()
-        try:
-            source_mtime = os.path.getmtime(source_file)
-        except OSError:
-            source_mtime = None
+        source_mtime = read_mtime if read_mtime is not None else _mtime_or_none(source_file)
         chunk_total = len(chunks)
         try:
             for batch_start in range(0, len(chunks), DRAWER_UPSERT_BATCH_SIZE):
@@ -823,6 +825,14 @@ def _split_new_and_duplicate_conversations(
         else:
             duplicates.append((content_hash, dup_source))
     return new_items, duplicates
+
+
+def _mtime_or_none(source_file: str) -> Optional[float]:
+    """The file's mtime, or None when it cannot be read."""
+    try:
+        return os.path.getmtime(source_file)
+    except OSError:
+        return None
 
 
 def _is_unchanged_since_last_mine(source_file: str, mined_mtimes: dict) -> bool:
@@ -1059,17 +1069,29 @@ def _mine_convos_impl(
     # 2000-file sweep used to spend >1h just deciding to skip.
     # prefetch_mined_set() does the same decisions in a single scan; loop
     # body becomes an O(1) dict lookup + a cheap local mtime comparison.
+    # Passing the candidate paths lets a small mine (a single ingested
+    # transcript, say) look up just those sources instead of scanning the
+    # whole palace.
     mined_mtimes: dict = (
-        prefetch_mined_set(collection, extract_mode=extract_mode) if collection is not None else {}
+        prefetch_mined_set(
+            collection,
+            extract_mode=extract_mode,
+            source_files=[str(f) for f in files],
+        )
+        if collection is not None
+        else {}
     )
     # content_hash -> source_file for transcripts already filed. Repeated
     # exports from Claude/ChatGPT commonly land under a new filename each
     # run even when the conversation itself is unchanged, so the
     # source_file-keyed skip above ("mined_mtimes") never recognizes them —
-    # this catches the same conversation reappearing at a new path.
+    # this catches the same conversation reappearing at a new path. It stays
+    # a full scan (a stored hash field can hold several comma-joined hashes,
+    # so it cannot be looked up by value), but with no files to mine nothing
+    # will consult it.
     mined_content_hashes: dict = (
         prefetch_content_hashes(collection, extract_mode=extract_mode)
-        if collection is not None
+        if collection is not None and files
         else {}
     )
 
@@ -1098,6 +1120,13 @@ def _mine_convos_impl(
         if not _is_regular_source_file(filepath, Path(convo_dir).expanduser().resolve()):
             files_skipped += 1
             continue
+
+        # Take the mtime before reading. A transcript that is appended to (or
+        # replaced) while this mine runs then keeps the older mtime on its
+        # drawers, so the next mine sees the change and re-mines. Reading the
+        # mtime after normalizing would stamp the new mtime on the old content
+        # and the next mine would skip the newer text.
+        read_mtime = _mtime_or_none(source_file)
 
         conversations = _normalize_convo_conversations(
             filepath,
@@ -1196,6 +1225,7 @@ def _mine_convos_impl(
             extract_mode,
             authored_at=_extract_authored_at(filepath),
             content_hash=content_hash,
+            read_mtime=read_mtime,
         )
         if skipped:
             files_skipped += 1

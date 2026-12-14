@@ -44,6 +44,7 @@ class _FakePgVectorClient:
         self.tables: dict = {}
         self.query_calls: list = []
         self.scroll_calls: list = []
+        self.scan_calls: list = []
         self.facet_calls: list = []
         _FakePgVectorClient.instances.append(self)
 
@@ -104,11 +105,16 @@ class _FakePgVectorClient:
         with_document=True,
         limit=None,
         offset=None,
+        ids=None,
     ):
         self.scroll_calls.append(
             {"where": where, "limit": limit, "offset": offset, "with_document": with_document}
         )
         rows = self._filtered(table, where)
+        if ids is not None:
+            # Mirror the real backend's "AND id = ANY(%s)" pushdown.
+            wanted = {str(item) for item in ids}
+            rows = [row for row in rows if row["id"] in wanted]
         if limit is not None or offset:
             # Mirror the real backend: ORDER BY id, then LIMIT/OFFSET.
             rows = sorted(rows, key=lambda row: row["id"])
@@ -130,6 +136,14 @@ class _FakePgVectorClient:
                 }
             )
         return out
+
+    def scan_metadata(self, table, *, after_id=None, limit=1000):
+        # Mirror the real backend: keyset page in id order, metadata only.
+        self.scan_calls.append({"after_id": after_id, "limit": limit})
+        rows = sorted(self._filtered(table, None), key=lambda row: row["id"])
+        if after_id is not None:
+            rows = [row for row in rows if row["id"] > after_id]
+        return [(row["id"], row.get("metadata") or {}) for row in rows[:limit]]
 
     def delete_rows(self, table, *, ids=None, where=None):
         rows = self.tables.get(table, {"rows": {}})["rows"]
@@ -1169,3 +1183,101 @@ def test_pgvector_facet_counts_passes_filter_to_sql_layer(tmp_path, fake_pgvecto
     _table, field, where, _limit = client.facet_calls[0]
     assert field == "room"
     assert where == {"wing": "engineering"}
+
+
+def _recording_client(rows=None):
+    """A real _PgVectorClient whose _execute records SQL instead of running it."""
+    client = _PgVectorClient(_PgVectorConfig(dsn="postgresql://localhost/unused", namespace=None))
+    calls = []
+
+    def fake_execute(sql, params=None, *, fetch=False, many=False):
+        calls.append((sql, list(params or [])))
+        return list(rows or []) if fetch else None
+
+    client._execute = fake_execute
+    return client, calls
+
+
+def test_pgvector_scroll_rows_pushes_ids_into_sql():
+    client, calls = _recording_client()
+
+    client.scroll_rows("t", ids=["a", "b"], with_document=False)
+
+    sql, params = calls[0]
+    assert "id = ANY(%s)" in sql
+    assert params[-1] == ["a", "b"]
+
+
+def test_pgvector_scroll_rows_empty_ids_runs_no_query():
+    client, calls = _recording_client()
+
+    assert client.scroll_rows("t", ids=[]) == []
+    assert calls == []
+
+
+def test_pgvector_scan_metadata_is_keyset_and_skips_documents():
+    client, calls = _recording_client(rows=[("a", {"wing": "x"}), ("b", '{"wing": "y"}')])
+
+    first = client.scan_metadata("t", limit=2)
+    client.scan_metadata("t", after_id="b", limit=2)
+
+    assert first == [("a", {"wing": "x"}), ("b", {"wing": "y"})]
+    first_sql, first_params = calls[0]
+    next_sql, next_params = calls[1]
+    assert "document" not in first_sql and "OFFSET" not in first_sql
+    assert first_sql.endswith("ORDER BY id LIMIT %s") and first_params == [2]
+    assert "WHERE id > %s ORDER BY id LIMIT %s" in next_sql
+    assert next_params == ["b", 2]
+
+
+def test_pgvector_get_by_ids_passes_ids_to_the_client(tmp_path, fake_pgvector, monkeypatch):
+    _backend, col = _collection(tmp_path)
+    col.add(
+        ids=["a", "b", "c"],
+        documents=["da", "db", "dc"],
+        metadatas=[{"wing": "x"}] * 3,
+        embeddings=[[1, 0], [0, 1], [0.5, 0.5]],
+    )
+    client = fake_pgvector.instances[0]
+    seen_ids = []
+    original = client.scroll_rows
+
+    def spy(table, **kwargs):
+        seen_ids.append(kwargs.get("ids"))
+        return original(table, **kwargs)
+
+    monkeypatch.setattr(client, "scroll_rows", spy)
+
+    result = col.get(ids=["c", "a"], include=["metadatas"])
+
+    assert seen_ids == [["c", "a"]]
+    assert result.ids == ["c", "a"]
+
+
+def test_pgvector_iter_metadata_walks_keyset_pages(tmp_path, fake_pgvector):
+    _backend, col = _collection(tmp_path)
+    col.add(
+        ids=["e", "a", "d", "b", "c"],
+        documents=["de", "da", "dd", "db", "dc"],
+        metadatas=[{"n": "e"}, {"n": "a"}, {"n": "d"}, {"n": "b"}, {"n": "c"}],
+        embeddings=[[1, 0], [0, 1], [0.5, 0.5], [0.2, 0.8], [0.3, 0.7]],
+    )
+    client = fake_pgvector.instances[0]
+    client.scroll_calls.clear()
+
+    metas = list(col.iter_metadata(page_size=2))
+
+    assert [m["n"] for m in metas] == ["a", "b", "c", "d", "e"]
+    assert client.scan_calls == [
+        {"after_id": None, "limit": 2},
+        {"after_id": "b", "limit": 2},
+        {"after_id": "d", "limit": 2},
+    ]
+    # The whole-table walk never goes through the OFFSET-paged get().
+    assert client.scroll_calls == []
+
+
+def test_pgvector_iter_metadata_empty_palace_yields_nothing(tmp_path, fake_pgvector):
+    _backend, col = _collection(tmp_path)
+
+    assert list(col.iter_metadata()) == []

@@ -1527,8 +1527,37 @@ def file_already_mined(
         return False
 
 
+def iter_collection_metadata(collection, page_size: int = 1000):
+    """Yield the metadata dict of every drawer in ``collection``.
+
+    A backend that sets ``supports_metadata_scan = True`` (pgvector) serves
+    this from ``iter_metadata()``, a keyset walk that skips the document
+    column. Every other collection is paged through
+    ``get(limit=, offset=, include=["metadatas"])`` as before. The flag is
+    compared with ``is True`` so a mock's auto-created attribute never
+    selects the fast path.
+    """
+    if getattr(collection, "supports_metadata_scan", False) is True:
+        yield from collection.iter_metadata(page_size=page_size)
+        return
+    total = collection.count()
+    offset = 0
+    while offset < total:
+        batch = collection.get(limit=page_size, offset=offset, include=["metadatas"])
+        batch_ids = batch["ids"]
+        yield from batch["metadatas"]
+        if not batch_ids:
+            break
+        offset += len(batch_ids)
+
+
+# Above this many candidate files, one filtered get per page costs more than a
+# single full scan, so the scoped path in prefetch_mined_set stops paying off.
+_PREFETCH_SCOPE_THRESHOLD = 50
+
+
 def prefetch_mined_set(
-    collection, extract_mode: Optional[str] = None
+    collection, extract_mode: Optional[str] = None, source_files: Optional[list] = None
 ) -> dict[str, Optional[float]]:
     """Pre-fetch source_file -> stored source_mtime for files already mined
     at the current NORMALIZE_VERSION, in one bulk pass instead of one
@@ -1561,41 +1590,59 @@ def prefetch_mined_set(
     `collection.get(where={"source_file": X})` costs ~2s on a 150k-drawer
     palace, making a 2000-file sweep take >1h of pure skip-checking. This
     helper drops that to a single paginated scan plus O(1) lookups.
+
+    When `source_files` is given and holds at most `_PREFETCH_SCOPE_THRESHOLD`
+    paths, the caller already knows the only source_file values that can
+    match, so a filtered `where={"source_file": {"$in": ...}}` get replaces
+    the full scan; an empty list reads nothing. Above the threshold, or when
+    `source_files` is omitted, the full scan runs as before.
     """
     # Per source_file: per stored_mtime group → count + optional chunk_total.
     # A source is only "mined" once some group is complete.
     groups: dict[str, dict] = {}
+
+    def _absorb(meta):
+        meta = meta or {}
+        src = meta.get("source_file")
+        if not src:
+            return
+        if not _metadata_matches_extract_mode(meta, extract_mode):
+            return
+        # Same default as file_already_mined: missing version == 1
+        version = meta.get("normalize_version", 1)
+        if version < NORMALIZE_VERSION:
+            return
+        stored_mtime = meta.get("source_mtime")
+        mtime_key = float(stored_mtime) if stored_mtime is not None else None
+        entry = groups.setdefault(src, {}).setdefault(mtime_key, {"count": 0, "chunk_total": None})
+        entry["count"] += 1
+        chunk_total = meta.get("chunk_total")
+        if chunk_total is not None:
+            try:
+                entry["chunk_total"] = int(chunk_total)
+            except (TypeError, ValueError):
+                pass
+
     try:
-        total = collection.count()
-        offset = 0
-        while offset < total:
-            batch = collection.get(limit=1000, offset=offset, include=["metadatas"])
-            for meta in batch["metadatas"]:
-                meta = meta or {}
-                src = meta.get("source_file")
-                if not src:
-                    continue
-                if not _metadata_matches_extract_mode(meta, extract_mode):
-                    continue
-                # Same default as file_already_mined: missing version == 1
-                version = meta.get("normalize_version", 1)
-                if version < NORMALIZE_VERSION:
-                    continue
-                stored_mtime = meta.get("source_mtime")
-                mtime_key = float(stored_mtime) if stored_mtime is not None else None
-                entry = groups.setdefault(src, {}).setdefault(
-                    mtime_key, {"count": 0, "chunk_total": None}
+        if source_files is not None and len(source_files) <= _PREFETCH_SCOPE_THRESHOLD:
+            wanted = [str(src) for src in source_files]
+            offset = 0
+            while wanted:
+                batch = collection.get(
+                    where={"source_file": {"$in": wanted}},
+                    limit=1000,
+                    offset=offset,
+                    include=["metadatas"],
                 )
-                entry["count"] += 1
-                chunk_total = meta.get("chunk_total")
-                if chunk_total is not None:
-                    try:
-                        entry["chunk_total"] = int(chunk_total)
-                    except (TypeError, ValueError):
-                        pass
-            if not batch["ids"]:
-                break
-            offset += len(batch["ids"])
+                batch_ids = batch["ids"]
+                for meta in batch["metadatas"]:
+                    _absorb(meta)
+                if len(batch_ids) < 1000:
+                    break
+                offset += len(batch_ids)
+        else:
+            for meta in iter_collection_metadata(collection):
+                _absorb(meta)
     except Exception:
         logger.warning("prefetch_mined_set: partial fetch, %d source groups loaded", len(groups))
 
@@ -1643,29 +1690,22 @@ def prefetch_content_hashes(
     """
     hashes: dict[tuple[str, str], str] = {}
     try:
-        total = collection.count()
-        offset = 0
-        while offset < total:
-            batch = collection.get(limit=1000, offset=offset, include=["metadatas"])
-            for meta in batch["metadatas"]:
-                meta = meta or {}
-                content_hash_field = meta.get("content_hash")
-                src = meta.get("source_file")
-                wing = meta.get("wing")
-                if not content_hash_field or not src or not wing:
-                    continue
-                if not _metadata_matches_extract_mode(meta, extract_mode):
-                    continue
-                version = meta.get("normalize_version", 1)
-                if version < NORMALIZE_VERSION:
-                    continue
-                for content_hash in content_hash_field.split(","):
-                    key = (wing, content_hash)
-                    if content_hash and key not in hashes:
-                        hashes[key] = src
-            if not batch["ids"]:
-                break
-            offset += len(batch["ids"])
+        for meta in iter_collection_metadata(collection):
+            meta = meta or {}
+            content_hash_field = meta.get("content_hash")
+            src = meta.get("source_file")
+            wing = meta.get("wing")
+            if not content_hash_field or not src or not wing:
+                continue
+            if not _metadata_matches_extract_mode(meta, extract_mode):
+                continue
+            version = meta.get("normalize_version", 1)
+            if version < NORMALIZE_VERSION:
+                continue
+            for content_hash in content_hash_field.split(","):
+                key = (wing, content_hash)
+                if content_hash and key not in hashes:
+                    hashes[key] = src
     except Exception:
         logger.warning("prefetch_content_hashes: partial fetch, %d hashes loaded", len(hashes))
     return hashes

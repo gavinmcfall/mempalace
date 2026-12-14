@@ -253,18 +253,29 @@ def compute_hallways_for_wing(
     #    palace_graph.
     metadatas: list = []
     try:
-        total = col.count()
-        batch_size = 5000
-        offset = 0
-        while offset < total:
-            batch = col.get(limit=batch_size, offset=offset, include=["metadatas"])
-            batch_metas = (batch or {}).get("metadatas") or []
-            if not batch_metas:
-                break
+        if getattr(col, "supports_metadata_scan", False) is True:
+            # Keyset walk without the document column (pgvector); see
+            # palace.iter_collection_metadata.
+            from .palace import iter_collection_metadata
+
             metadatas.extend(
-                m for m in batch_metas if isinstance(m, dict) and m.get("wing") == wing
+                m
+                for m in iter_collection_metadata(col, page_size=5000)
+                if isinstance(m, dict) and m.get("wing") == wing
             )
-            offset += len(batch_metas)
+        else:
+            total = col.count()
+            batch_size = 5000
+            offset = 0
+            while offset < total:
+                batch = col.get(limit=batch_size, offset=offset, include=["metadatas"])
+                batch_metas = (batch or {}).get("metadatas") or []
+                if not batch_metas:
+                    break
+                metadatas.extend(
+                    m for m in batch_metas if isinstance(m, dict) and m.get("wing") == wing
+                )
+                offset += len(batch_metas)
     except Exception:
         logger.warning(
             "compute_hallways_for_wing: collection fetch failed for %s", wing, exc_info=True
