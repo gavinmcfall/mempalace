@@ -66,12 +66,36 @@ _MARKER_FILENAME = "pgvector_backend.json"
 _MAX_IDENTIFIER = 63  # Postgres identifier byte limit.
 _TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
 # Operators that translate to a JSONB containment predicate and so can be
-# pushed down to SQL. Comparisons, $or and $contains stay on the local exact
-# path (Python filtering), mirroring the Qdrant backend's local fallback.
+# pushed down to SQL. $or, $contains and comparisons with a non-string operand
+# stay on the local exact path (Python filtering), mirroring the Qdrant
+# backend's local fallback.
 _SUPPORTED_OPERATORS = frozenset(
     {"$eq", "$ne", "$in", "$nin", "$and", "$or", "$contains", "$gt", "$gte", "$lt", "$lte"}
 )
 _PUSHDOWN_OPERATORS = frozenset({"$eq", "$ne", "$in", "$nin", "$and"})
+# Comparisons push down only when the operand is a string: SQL then compares
+# text in code-point order, which is what ``_compare`` does in Python, with no
+# cast involved. A numeric operand would need a cast, so it stays local.
+_RANGE_SQL_OPERATORS = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}
+
+
+def _pushdown_operator(op: str, operand: Any) -> bool:
+    """True when ``op`` with ``operand`` translates to an exact SQL predicate."""
+    if op in _PUSHDOWN_OPERATORS:
+        return True
+    return op in _RANGE_SQL_OPERATORS and isinstance(operand, str)
+
+
+def _where_has_range(where: Any) -> bool:
+    """True when a ``where`` filter carries a pushed-down string comparison."""
+    if isinstance(where, list):
+        return any(_where_has_range(item) for item in where)
+    if not isinstance(where, dict):
+        return False
+    for key, value in where.items():
+        if key in _RANGE_SQL_OPERATORS or _where_has_range(value):
+            return True
+    return False
 
 
 def _utcnow() -> str:
@@ -291,9 +315,11 @@ def _requires_local_filter(where: Optional[dict], where_document: Optional[dict]
     """True when ``where``/``where_document`` cannot be fully pushed to SQL.
 
     Equality, ``$in``, ``$nin``, ``$ne`` and ``$and`` become JSONB containment
-    predicates; everything else ($or, $contains, comparisons, any
-    where_document) is evaluated on the local exact path so correctness never
-    depends on a hand-rolled SQL cast.
+    predicates, and ``$gt``/``$gte``/``$lt``/``$lte`` with a string operand
+    become code-point text comparisons; everything else ($or, $contains,
+    comparisons with any other operand, any where_document) is evaluated on
+    the local exact path so correctness never depends on a hand-rolled SQL
+    cast.
     """
     if where_document:
         return True
@@ -305,13 +331,13 @@ def _requires_local_filter(where: Optional[dict], where_document: Optional[dict]
         if not isinstance(node, dict):
             continue
         for key, value in node.items():
-            if key.startswith("$") and key not in _PUSHDOWN_OPERATORS:
+            if key.startswith("$") and not _pushdown_operator(key, value):
                 return True
             if isinstance(value, dict):
                 # A field mapping to an operator dict: only pushdown operators
                 # keep it on the fast path.
-                for op in value:
-                    if op.startswith("$") and op not in _PUSHDOWN_OPERATORS:
+                for op, operand in value.items():
+                    if op.startswith("$") and not _pushdown_operator(op, operand):
                         return True
                 stack.append(value)
             elif isinstance(value, list):
@@ -467,6 +493,15 @@ def _field_sql(field: str, expression: Any, params: list) -> str:
                     params.append(_json_dumps({field: item}))
                     ors.append("metadata @> %s::jsonb")
                 parts.append("(NOT (" + (" OR ".join(ors) if ors else "FALSE") + "))")
+            elif op in _RANGE_SQL_OPERATORS and isinstance(operand, str):
+                # Matches ``_compare``: only a JSON string compares, and in
+                # code-point order (UTF-8 bytes under the "C" collation), so a
+                # missing key, null, number or bool never matches.
+                params.extend([field, field, operand])
+                parts.append(
+                    "(jsonb_typeof(metadata -> %s::text) = 'string' AND "
+                    f'(metadata ->> %s::text) COLLATE "C" {_RANGE_SQL_OPERATORS[op]} %s::text)'
+                )
             else:  # pragma: no cover - guarded by _requires_local_filter
                 raise UnsupportedFilterError(f"operator {op!r} not pushed down by pgvector")
         return " AND ".join(parts) if parts else "TRUE"
@@ -704,7 +739,11 @@ class _PgVectorClient:
             f"SELECT {cols}, embedding <=> %s::vector AS distance "
             f"FROM {qi} WHERE {where_sql} ORDER BY distance ASC LIMIT %s"
         )
-        rows = self._execute(sql, params, fetch=True)
+        # A range filter (a search date window) is planned with its values
+        # every time: a prepared generic plan cannot see the bounds, the same
+        # trap as "metadata @> $n" in scan_metadata.
+        prepare = False if _where_has_range(where) else None
+        rows = self._execute(sql, params, fetch=True, prepare=prepare)
         return [
             self._row(record, with_embedding=with_embedding, with_distance=True)
             for record in rows or []
@@ -1516,6 +1555,9 @@ class PgVectorBackend(BaseBackend):
             "supports_metadata_facets",
             "supports_namespace_isolation",
             "supports_server_side_indexes",
+            # $gt/$gte/$lt/$lte with a string operand filter in SQL, so a
+            # search date window narrows the vector query itself.
+            "supports_string_range_filters",
             "server_mode",
         }
     )

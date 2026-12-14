@@ -1381,3 +1381,217 @@ def test_pgvector_iter_id_metadata_yields_ids_with_only_the_named_keys(tmp_path,
         {"after_id": "b", "limit": 2, "keys": ["filed_at", "wing"], "where": {"wing": "x"}},
     ]
     assert client.scroll_calls == []
+
+
+# ── string range pushdown: search date window (filed_at) ──────────────
+
+
+def test_pgvector_backend_advertises_supports_string_range_filters():
+    assert "supports_string_range_filters" in PgVectorBackend.capabilities
+
+
+@pytest.mark.parametrize(
+    ("where", "local"),
+    [
+        ({"filed_at": {"$gte": "2026-12-14"}}, False),
+        ({"filed_at": {"$gte": "2026-12-14", "$lt": "2026-12-15"}}, False),
+        ({"$and": [{"wing": "w"}, {"filed_at": {"$lt": "2026-12-15"}}]}, False),
+        ({"filed_at": {"$gt": "a", "$lte": "b"}}, False),
+        # A numeric operand would need a cast: still the local exact path.
+        ({"rank": {"$gte": 2}}, True),
+        ({"rank": {"$lt": 2.5}}, True),
+        ({"$or": [{"filed_at": {"$gte": "2026-12-14"}}, {"wing": "w"}]}, True),
+    ],
+)
+def test_pgvector_string_comparisons_push_down_numeric_stay_local(where, local):
+    from mempalace.backends.pgvector import _requires_local_filter
+
+    assert _requires_local_filter(where) is local
+
+
+def test_pgvector_query_rows_string_range_is_typed_code_point_sql():
+    client, calls = _recording_client()
+
+    client.query_rows(
+        "t",
+        vector=[1.0, 0.0],
+        limit=75,
+        where={
+            "$and": [
+                {"wing": "w"},
+                {"filed_at": {"$gte": "2026-12-14"}},
+                {"filed_at": {"$lt": "2026-12-15"}},
+            ]
+        },
+        with_embedding=False,
+    )
+
+    sql, params = calls[0]
+    range_sql = (
+        "(jsonb_typeof(metadata -> %s::text) = 'string' AND "
+        '(metadata ->> %s::text) COLLATE "C" {op} %s::text)'
+    )
+    assert (
+        "WHERE (metadata @> %s::jsonb) AND "
+        f"({range_sql.format(op='>=')}) AND ({range_sql.format(op='<')}) "
+        "ORDER BY distance ASC LIMIT %s"
+    ) in sql
+    assert json.loads(params[1]) == {"wing": "w"}
+    assert params[2:] == [
+        "filed_at",
+        "filed_at",
+        "2026-12-14",
+        "filed_at",
+        "filed_at",
+        "2026-12-15",
+        75,
+    ]
+    # A date window is planned with its bounds every run, never generically.
+    assert client.prepare_flags == [False]
+
+
+def test_pgvector_query_rows_without_range_keeps_default_prepare():
+    client, calls = _recording_client()
+
+    client.query_rows("t", vector=[1.0, 0.0], limit=5, where={"wing": "w"}, with_embedding=False)
+    client.query_rows("t", vector=[1.0, 0.0], limit=5, where=None, with_embedding=False)
+
+    assert client.prepare_flags == [None, None]
+
+
+def test_pgvector_string_range_query_reaches_sql_layer_and_matches_compare(
+    tmp_path, fake_pgvector
+):
+    _backend, col = _collection(tmp_path)
+    col.add(
+        ids=["old", "new", "numeric", "undated", "boundary"],
+        documents=["d1", "d2", "d3", "d4", "d5"],
+        metadatas=[
+            {"filed_at": "2026-12-13T23:59:59.999999"},
+            {"filed_at": "2026-12-14T07:07:08.150594"},
+            {"filed_at": 20261214},
+            {"wing": "w"},
+            {"filed_at": "2026-12-14"},
+        ],
+        embeddings=[[1, 0], [0.9, 0.1], [0.8, 0.2], [0.7, 0.3], [0.6, 0.4]],
+    )
+    client = fake_pgvector.instances[0]
+    client.query_calls.clear()
+    where = {"filed_at": {"$gte": "2026-12-14"}}
+
+    result = col.query(query_embeddings=[[1, 0]], n_results=5, where=where)
+
+    # Pushed to the client (the SQL layer), not filtered on the local path.
+    assert client.query_calls == [where]
+    # Only strings compare: a numeric or missing filed_at never matches.
+    assert result.ids == [["new", "boundary"]]
+
+
+@pytest.fixture
+def pgvector_search_palace(tmp_path, monkeypatch, fake_pgvector):
+    """A pgvector palace on the fake client whose embedder puts every drawer
+    whose text starts with "near" right on the query and "target" far off it."""
+    import mempalace.backends.embedding_wrapper as embedding_wrapper
+    from mempalace import palace
+
+    def embed(texts):
+        out = []
+        for text in texts:
+            if text.startswith("target"):
+                out.append([0.3, 1.0])
+            elif text.startswith("near"):
+                out.append([1.0, 0.01 * len(text)])
+            else:
+                out.append([1.0, 0.0])
+        return out
+
+    monkeypatch.setattr(embedding_wrapper, "_embed_texts", embed)
+    monkeypatch.setenv("MEMPALACE_BACKEND_EXPLICIT", "pgvector")
+    monkeypatch.setenv("MEMPALACE_BACKEND", "pgvector")
+
+    def seed(near_filed_at, target_filed_at, near_count=20):
+        col = palace.get_collection(str(tmp_path), "mempalace_drawers", create=True)
+        ids = [f"near{i}" for i in range(near_count)] + ["target"]
+        docs = [f"near budget note {i}" for i in range(near_count)] + ["target offsite"]
+        metas = [
+            {"wing": "w", "room": "r", "source_file": f"{i}.md", "filed_at": near_filed_at}
+            for i in ids
+        ]
+        metas[-1]["filed_at"] = target_filed_at
+        col.add(ids=ids, documents=docs, metadatas=metas)
+        # The registry keeps one backend per process, so a client made by an
+        # earlier test may serve this palace; take the one this palace uses.
+        return str(tmp_path), col._client
+
+    return seed
+
+
+def test_search_memories_window_narrows_the_pgvector_query(pgvector_search_palace):
+    from mempalace.searcher import search_memories
+
+    # 20 out-of-window drawers sit nearer the query than the one in-window
+    # drawer, and the window pool for n_results=1 is 15: a post-filter would
+    # see only out-of-window rows and return nothing.
+    palace_path, client = pgvector_search_palace("2026-12-13T09:00:00", "2026-12-14T07:07:08")
+    client.query_calls.clear()
+
+    result = search_memories("budget", palace_path, n_results=1, since="2026-12-14")
+
+    assert [hit["drawer_id"] for hit in result["results"]] == ["target"]
+    assert "date_filter_pool_truncated" not in result
+    assert client.query_calls[0] == {"filed_at": {"$gte": "2026-12-14"}}
+
+
+def test_search_memories_window_bounds_join_the_wing_room_filter(pgvector_search_palace):
+    from mempalace.searcher import search_memories
+
+    palace_path, client = pgvector_search_palace("2026-12-13T09:00:00", "2026-12-14T07:07:08")
+    client.query_calls.clear()
+
+    result = search_memories(
+        "budget",
+        palace_path,
+        wing="w",
+        room="r",
+        n_results=1,
+        since="2026-12-14",
+        before="2026-12-15",
+    )
+
+    assert [hit["drawer_id"] for hit in result["results"]] == ["target"]
+    assert client.query_calls[0] == {
+        "$and": [
+            {"wing": "w"},
+            {"room": "r"},
+            {"filed_at": {"$gte": "2026-12-14"}},
+            {"filed_at": {"$lt": "2026-12-15"}},
+        ]
+    }
+
+
+def test_search_memories_full_in_window_pool_is_not_truncated(pgvector_search_palace):
+    from mempalace.searcher import search_memories
+
+    palace_path, _client = pgvector_search_palace("2026-12-14T09:00:00", "2026-12-14T10:00:00")
+
+    result = search_memories("budget", palace_path, n_results=1, since="2026-12-14")
+
+    # The pool (15) came back full, but every row is in the window: the
+    # nearest in-window drawer is in it, so nothing was cut short.
+    assert result["total_before_filter"] == 15
+    assert len(result["results"]) == 1
+    assert "date_filter_pool_truncated" not in result
+
+
+def test_search_memories_flags_a_pool_eaten_by_the_boundary_day(pgvector_search_palace):
+    from mempalace.searcher import search_memories
+
+    # A timed bound narrows the query by whole day, so the pool fills with
+    # same-day drawers filed before 12:00; the exact check drops them all.
+    # The result is thin and must say so.
+    palace_path, _client = pgvector_search_palace("2026-12-14T08:00:00", "2026-12-14T13:00:00")
+
+    result = search_memories("budget", palace_path, n_results=1, since="2026-12-14T12:00:00")
+
+    assert result["results"] == []
+    assert result["date_filter_pool_truncated"] is True

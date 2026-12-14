@@ -1464,6 +1464,141 @@ class TestSearchMemoriesDateFilter:
         assert not any("_chunk_" in drawer_id for drawer_id in excluded)
 
 
+class TestDateWindowQueryPushdown:
+    """A backend that range-filters strings gets the window's day bounds in
+    the vector query's ``where``; every other backend keeps the post-filter."""
+
+    RANGE_BACKEND = frozenset({"supports_string_range_filters"})
+
+    def _range_collection(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(_backend=SimpleNamespace(capabilities=self.RANGE_BACKEND))
+
+    def test_midnight_before_bounds_by_its_own_day(self):
+        from mempalace.searcher import _window_sql_prefilters
+
+        assert _window_sql_prefilters(None, datetime(2026, 12, 15)) == [("<", "2026-12-15")]
+
+    def test_timed_bounds_take_their_whole_day(self):
+        from mempalace.searcher import _window_sql_prefilters
+
+        assert _window_sql_prefilters(datetime(2026, 12, 14, 12), datetime(2026, 12, 15, 9)) == [
+            (">=", "2026-12-14"),
+            ("<", "2026-12-16"),
+        ]
+
+    def test_day_bounds_hold_every_in_window_spelling(self):
+        # The SQL bounds are a superset of the exact window for every ISO
+        # spelling with a YYYY-MM-DD prefix, compared as the backend does:
+        # strings in code-point order.
+        from datetime import timedelta
+
+        from mempalace.date_window import filed_at_in_window
+        from mempalace.searcher import _window_sql_prefilters
+
+        day = datetime(2026, 12, 14)
+        instants = [
+            day + timedelta(hours=h, microseconds=us)
+            for h in (-1, 0, 11, 12, 13, 23, 24, 25, 36, 47, 48)
+            for us in (-1, 0, 1, 500_000)
+        ]
+        bounds = [None] + [
+            day + timedelta(hours=h, microseconds=us)
+            for h in (0, 12, 24, 36)
+            for us in (0, 1, 500_000)
+        ]
+
+        def spellings(moment):
+            yield moment.isoformat()
+            yield moment.isoformat(sep=" ")
+            yield moment.isoformat(sep="t")
+            yield moment.isoformat(timespec="minutes")
+            yield moment.isoformat(timespec="hours")
+            yield moment.isoformat() + "Z"
+            yield moment.isoformat() + "+13:00"
+            if moment.time() == datetime.min.time():
+                yield moment.date().isoformat()
+
+        checked = 0
+        for since_dt in bounds:
+            for before_dt in bounds:
+                if since_dt is None and before_dt is None:
+                    continue
+                if since_dt is not None and before_dt is not None and since_dt >= before_dt:
+                    continue
+                prefilters = _window_sql_prefilters(since_dt, before_dt)
+                for moment in instants:
+                    for filed_at in spellings(moment):
+                        if not filed_at_in_window(filed_at, since_dt, before_dt):
+                            continue
+                        checked += 1
+                        for op, bound in prefilters:
+                            held = filed_at >= bound if op == ">=" else filed_at < bound
+                            assert held, (filed_at, since_dt, before_dt, op, bound)
+        assert checked > 1000
+
+    def test_chroma_collection_keeps_today_post_filter(self, palace_path, seeded_collection):
+        from mempalace.searcher import _drawer_query_where
+
+        col = get_collection(palace_path, create=False)
+        where = {"wing": "project"}
+
+        assert _drawer_query_where(col, where, datetime(2026, 1, 2), None) == (where, False)
+
+    def test_range_backend_gets_bounds_anded_in(self):
+        from mempalace.searcher import _drawer_query_where
+
+        where, pushed = _drawer_query_where(
+            self._range_collection(),
+            {"$and": [{"wing": "w"}, {"room": "r"}]},
+            datetime(2026, 12, 14),
+            datetime(2026, 12, 15),
+        )
+
+        assert pushed is True
+        assert where == {
+            "$and": [
+                {"wing": "w"},
+                {"room": "r"},
+                {"filed_at": {"$gte": "2026-12-14"}},
+                {"filed_at": {"$lt": "2026-12-15"}},
+            ]
+        }
+
+    def test_range_backend_without_other_filters_gets_a_bare_bound(self):
+        from mempalace.searcher import _drawer_query_where
+
+        where, pushed = _drawer_query_where(
+            self._range_collection(), {}, datetime(2026, 12, 14), None
+        )
+
+        assert (where, pushed) == ({"filed_at": {"$gte": "2026-12-14"}}, True)
+
+    def test_range_backend_with_no_bound_to_push_keeps_where(self):
+        # before at the calendar ceiling has no next day to bound by.
+        from mempalace.searcher import _drawer_query_where
+
+        where, pushed = _drawer_query_where(
+            self._range_collection(), {"wing": "w"}, None, datetime(9999, 12, 31, 12)
+        )
+
+        assert (where, pushed) == ({"wing": "w"}, False)
+
+    def test_no_window_never_touches_where(self):
+        from mempalace.searcher import _drawer_query_where
+
+        assert _drawer_query_where(self._range_collection(), {"wing": "w"}, None, None) == (
+            {"wing": "w"},
+            False,
+        )
+
+    def test_magicmock_backend_is_not_a_range_backend(self):
+        from mempalace.searcher import _supports_string_range_filters
+
+        assert _supports_string_range_filters(MagicMock()) is False
+
+
 class TestCliSearchDateFilter:
     """The printing CLI path accepts the same since/before window."""
 

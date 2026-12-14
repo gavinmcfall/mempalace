@@ -15,7 +15,7 @@ import math
 import os
 import re
 import sqlite3
-from datetime import timedelta
+from datetime import time, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -666,13 +666,14 @@ def search(
     # creation — their similarity scores will be junk until they run repair.
     _warn_if_legacy_metric(col)
 
-    where = build_where_filter(wing, room)
+    where = _drawer_query_where(col, build_where_filter(wing, room), since_dt, before_dt)[0]
 
     try:
         kwargs = {
             "query_texts": [query],
             # The window is a post-filter (ChromaDB can't range-compare
-            # string metadata), so widen the fetch the same way the
+            # string metadata; pgvector also narrows the query by day, see
+            # _drawer_query_where), so widen the fetch the same way the
             # programmatic path does and trim back after filtering.
             "n_results": _candidate_pool_size(n_results, date_window_active)
             if date_window_active
@@ -772,7 +773,9 @@ def _window_sql_prefilters(since_dt, before_dt) -> list:
     day and drop an in-window row at the SQL layer, where the
     authoritative Python re-filter (offset drop, unparseable exclusion —
     mirroring the wing/room double-check) can't recover it. Day
-    granularity costs at most one extra day of candidates per bound;
+    granularity costs at most one extra day of candidates per bound, and
+    none for a bound at midnight (a bare date): every drawer before
+    midnight of day D carries a date prefix that sorts before ``"D"``.
     Python decides the exact window.
     """
     prefilters = []
@@ -780,7 +783,10 @@ def _window_sql_prefilters(since_dt, before_dt) -> list:
         prefilters.append((">=", since_dt.date().isoformat()))
     if before_dt is not None:
         try:
-            upper = (before_dt + timedelta(days=1)).date().isoformat()
+            if before_dt.time() == time.min:
+                upper = before_dt.date().isoformat()
+            else:
+                upper = (before_dt + timedelta(days=1)).date().isoformat()
         except OverflowError:
             # before at the calendar ceiling ("9999-12-31" as an open-ended
             # sentinel): there is no next day to bound by, so skip the SQL
@@ -1191,11 +1197,87 @@ def _candidate_pool_size(n_results: int, date_window_active: bool) -> int:
     the pool never drops below ``n_results`` itself, or an oversized
     request could return fewer rows than an unfiltered query would.
     ``date_filter_pool_truncated`` in the response flags a full pool so a
-    capped result is never silent.
+    capped result is never silent. A backend that filters the window in
+    the query itself (see ``_drawer_query_where``) keeps the same pool:
+    its bounds are day-granular, so the exact check can still drop
+    boundary-day rows.
     """
     if not date_window_active:
         return n_results * 3
     return max(min(n_results * 15, 500), n_results)
+
+
+_WINDOW_WHERE_OPERATORS = {">=": "$gte", "<": "$lt"}
+
+
+def _supports_string_range_filters(col) -> bool:
+    """True if the collection's backend filters ``$gte``/``$lt`` on strings in its query."""
+    backend = getattr(col, "_backend", None)
+    capabilities = getattr(backend, "capabilities", None)
+    return (
+        isinstance(capabilities, (set, frozenset))
+        and "supports_string_range_filters" in capabilities
+    )
+
+
+def _drawer_query_where(drawers_col, where, since_dt, before_dt):
+    """``(where, window_pushed)`` for the drawer vector query.
+
+    A backend that range-filters strings (pgvector) gets the date window's
+    day-granular bounds from ``_window_sql_prefilters`` ANDed into the
+    filter, so its top-K are the nearest drawers inside the window rather
+    than the nearest drawers overall. The bounds are a superset of the
+    window; the exact ``filed_at_in_window`` check still runs on every
+    candidate afterwards. Any other backend (ChromaDB rejects string
+    operands for ``$gte``/``$lt``) gets ``where`` back unchanged and the
+    window stays a post-filter on the widened pool.
+    """
+    if since_dt is None and before_dt is None:
+        return where, False
+    if not _supports_string_range_filters(drawers_col):
+        return where, False
+    bounds = [
+        {"filed_at": {_WINDOW_WHERE_OPERATORS[op]: bound}}
+        for op, bound in _window_sql_prefilters(since_dt, before_dt)
+    ]
+    if not bounds:
+        return where, False
+    if where and list(where) == ["$and"]:
+        clauses = list(where["$and"]) + bounds
+    else:
+        clauses = ([where] if where else []) + bounds
+    return (clauses[0] if len(clauses) == 1 else {"$and": clauses}), True
+
+
+def _date_pool_truncated(
+    drawer_results,
+    *,
+    pool_size: int,
+    n_results: int,
+    date_window_active: bool,
+    window_pushed: bool,
+    since_dt,
+    before_dt,
+) -> bool:
+    """True when a full candidate pool may have cut in-window drawers short.
+
+    With the window as a post-filter, any full pool is flagged: drawers
+    beyond it never got a chance to match. With the window in the query,
+    the pool already holds the nearest drawers inside the day-granular
+    bounds, so it falls short only when the exact check dropped enough
+    boundary-day rows to leave fewer than ``n_results`` in the window.
+    """
+    fetched = len(_first_or_empty(drawer_results, "documents"))
+    if not date_window_active or fetched < pool_size:
+        return False
+    if not window_pushed:
+        return True
+    in_window = sum(
+        1
+        for meta in _first_or_empty(drawer_results, "metadatas")
+        if filed_at_in_window((meta or {}).get("filed_at"), since_dt, before_dt)
+    )
+    return in_window < n_results
 
 
 # Strategy dispatch — keeps search_memories' branch count under the
@@ -1341,13 +1423,12 @@ def _search_result_envelope(
     before,
     hits: list,
     candidates_fetched: int,
-    pool_size: int,
-    date_window_active: bool,
+    pool_truncated: bool,
 ) -> dict:
     """Assemble the ``search_memories`` response dict.
 
-    When a date window is active and the widened candidate pool came back
-    full, drawers beyond the pool never got a chance to match the window —
+    ``pool_truncated`` (see ``_date_pool_truncated``) means in-window
+    drawers beyond the candidate pool may have been missed —
     ``date_filter_pool_truncated`` flags it so a thin result under a date
     filter is never mistaken for "that's all there was".
     """
@@ -1363,7 +1444,7 @@ def _search_result_envelope(
         "total_before_filter": candidates_fetched,
         "results": hits,
     }
-    if date_window_active and candidates_fetched >= pool_size:
+    if pool_truncated:
         result["date_filter_pool_truncated"] = True
     return result
 
@@ -1629,10 +1710,13 @@ def search_memories(
             results) — ``[since, before)`` window semantics shared with
             ``list_drawers`` (#1128): wall-clock naive comparison, drawers
             with missing/unparseable ``filed_at`` excluded while a bound is
-            active. Filtering happens after retrieval (ChromaDB rejects
-            string operands for ``$gte``/``$lt``), so the candidate pool is
-            widened via ``_candidate_pool_size`` — see
-            ``date_filter_pool_truncated`` in the response.
+            active. On ChromaDB, filtering happens after retrieval (it
+            rejects string operands for ``$gte``/``$lt``), so the candidate
+            pool is widened via ``_candidate_pool_size`` — see
+            ``date_filter_pool_truncated`` in the response. A backend that
+            range-filters strings (pgvector) also narrows the vector query
+            to the window's days, so its pool is the nearest in-window
+            drawers (``_drawer_query_where``).
         before: Optional exclusive ISO upper bound; see ``since``.
         n_results: Max results to return.
         max_distance: Max cosine distance threshold. The palace collection uses
@@ -1698,6 +1782,7 @@ def search_memories(
 
     metric = _metric_for_collection(drawers_col)
     where = build_where_filter(wing, room, source_file)
+    drawer_where, window_pushed = _drawer_query_where(drawers_col, where, since_dt, before_dt)
 
     # Hybrid retrieval: always query drawers directly (the floor), then use
     # closet hits to boost rankings. Closets are a ranking SIGNAL, never a
@@ -1713,8 +1798,8 @@ def search_memories(
             "n_results": pool_size,  # over-fetch for re-ranking
             "include": ["documents", "metadatas", "distances"],
         }
-        if where:
-            dkwargs["where"] = where
+        if drawer_where:
+            dkwargs["where"] = drawer_where
         drawer_results = _query_drawers_with_filter_fallback(
             drawers_col, dkwargs, query, n_results, wing, room, source_file
         )
@@ -1910,8 +1995,15 @@ def search_memories(
         before=before,
         hits=hits,
         candidates_fetched=len(_first_or_empty(drawer_results, "documents")),
-        pool_size=pool_size,
-        date_window_active=date_window_active,
+        pool_truncated=_date_pool_truncated(
+            drawer_results,
+            pool_size=pool_size,
+            n_results=n_results,
+            date_window_active=date_window_active,
+            window_pushed=window_pushed,
+            since_dt=since_dt,
+            before_dt=before_dt,
+        ),
     )
 
 
