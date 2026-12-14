@@ -8,16 +8,21 @@
 # proxied requests (keeps clients unchanged — no bearer token needed).
 FROM python:3.12-slim-bookworm
 
-# Pin: MemPalace v3.7.1 (2026-08-14). Bumped from develop@8ec284db (post-v3.5.0)
-# for #2038, which implements facet_counts on the pgvector backend: stock
-# tool_status now tallies wing/room with a SQL GROUP BY, so serve.py's own status
-# monkeypatch is gone. v3.7.1 is the smallest release containing #2038; between
-# the two refs the pgvector backend changed only by #2038 itself.
-ARG MEMPALACE_REF=359c579d2028fd5f4964984297abf67417e7c105
+# Pin: MemPalace v3.7.1 (2026-08-14) plus one commit, on this fork's branch
+# bridge/mempalace-v3.7.1-patched. v3.7.1 brought #2038 (facet_counts on the
+# pgvector backend, so stock tool_status tallies wing/room with a SQL GROUP BY).
+# The extra commit makes background mining usable on a 1.46M-drawer palace:
+# keyset metadata scans without the document column, prefetch scoped to the
+# files being mined, get(ids=) pushed into SQL, and the transcript mtime taken
+# before it is read. Upstream v3.12 has most of it already, but not the keyset
+# scan; drop the patch when the pin moves to an upstream release that has all
+# of it.
+ARG MEMPALACE_REPO=gavinmcfall/mempalace
+ARG MEMPALACE_REF=c0a7062d4e1b76683da520d63e920720f0afcb42
 ARG CADDY_VERSION=2.8.4
 
 RUN pip install --no-cache-dir \
-      "mempalace[pgvector] @ https://github.com/MemPalace/mempalace/archive/${MEMPALACE_REF}.tar.gz"
+      "mempalace[pgvector] @ https://github.com/${MEMPALACE_REPO}/archive/${MEMPALACE_REF}.tar.gz"
 
 # caddy — Host-rewriting reverse proxy in front of the loopback-bound native MCP
 # HTTP server. One well-behaved proxy process (no per-session spawning), so it
